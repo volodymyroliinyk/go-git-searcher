@@ -1,1 +1,5 @@
 .idea
+git_projects_report*.csv
+git_projects_merged.csv
+git_projects_push_*.sh
+git_searcher.json

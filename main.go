@@ -1,207 +1,130 @@
 package main
 
 import (
-    "context"
-    "encoding/csv"
-    "errors"
-    "flag"
-    "fmt"
-    "os"
-    "os/exec"
-    "path/filepath"
-    "sort"
-    "strings"
-    "time"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
 )
-
-type GitProject struct {
-    Path           string
-    ProjectName    string
-    RemoteRepo     string
-    LastCommitDate time.Time
-}
-
-// Add this helper to force output
-func printAndFlush(s string) {
-    fmt.Print(s)
-
-    // os.Stdout is of type *os.File and already supports the Sync() method
-    // Therefore, type assertion is not needed.
-    if err := os.Stdout.Sync(); err != nil {
-        // Synchronization error handling is desirable, but often ignored
-        // fmt.Printf("Error syncing stdout: %v\n", err)
-    }
-}
 
 type stringSliceFlag []string
 
 func (s *stringSliceFlag) String() string {
-    return strings.Join(*s, ",")
+	return strings.Join(*s, ",")
 }
 
 func (s *stringSliceFlag) Set(value string) error {
-    *s = append(*s, value)
-    return nil
+	*s = append(*s, value)
+	return nil
 }
 
 func main() {
-    var directories stringSliceFlag
-    flag.Var(&directories, "directory", "Path to a directory to search (can be repeated)")
+	var directories, excludes stringSliceFlag
+	flag.Var(&directories, "directory", "Path to a directory to search (can be repeated); replaces the directories of the config file")
+	flag.Var(&excludes, "exclude", "Directory name or full path to skip (can be repeated)")
+	configPath := flag.String("config", "", "Config file (default "+defaultConfigFile+", if it exists)")
+	pushScript := flag.Bool("push-script", false, "Also write a script that creates private GitHub repositories for projects without a remote")
+	merge := flag.Bool("merge", false, "Compare reports of several computers: --merge report1.csv report2.csv")
+	flag.Parse()
 
-    flag.Parse()
-
-    if len(directories) == 0 {
-        fmt.Println("❌ Please provide at least one --directory=/path")
-        os.Exit(1)
-    }
-
-    var gitProjects []GitProject
-
-    for _, rootDir := range directories {
-        rootDir = strings.TrimSpace(rootDir)
-        fmt.Printf("🔍 Scanning: %s\n", rootDir)
-
-        err := filepath.Walk(rootDir, func(path string, info os.FileInfo, err error) error {
-            if info != nil && info.IsDir() {
-                printAndFlush(fmt.Sprintf("Entering: %s\n", path))
-            }
-
-            if err != nil {
-                // Log the error (for example, "permission denied") and return nil
-                // to continue traversing other parts of the tree.
-                fmt.Printf("🚫 Skipped due to error in %s: %v\n", path, err)
-                return nil // We continue the detour
-            }
-            if info.IsDir() && strings.HasSuffix(path, "/.git") {
-                printAndFlush(path)
-                projectPath := filepath.Dir(path)
-                projectName := filepath.Base(projectPath)
-                remoteRepo, lastCommitDate, err := getGitInfo(projectPath)
-                if err != nil {
-                    fmt.Printf("!❌ [%s] Skipping project due to error: %v\n", projectPath, err) // Mark the gap
-                    return nil
-                }
-                gitProjects = append(gitProjects, GitProject{
-                    Path:           projectPath,
-                    ProjectName:    projectName,
-                    RemoteRepo:     remoteRepo,
-                    LastCommitDate: lastCommitDate,
-                })
-
-                printAndFlush("+")
-            } else if info.IsDir() {
-                printAndFlush(path)
-                printAndFlush(".")
-                return nil
-            }
-            return nil
-        })
-
-        if err != nil {
-            fmt.Printf("🚫 Error while scanning '%s': %v\n", rootDir, err)
-            continue
-        }
-    }
-
-    // Sorting
-    sort.Slice(gitProjects, func(i, j int) bool {
-        if gitProjects[i].RemoteRepo != "" && gitProjects[j].RemoteRepo != "" {
-            if gitProjects[i].RemoteRepo == gitProjects[j].RemoteRepo {
-                return gitProjects[i].LastCommitDate.After(gitProjects[j].LastCommitDate)
-            }
-
-            return gitProjects[i].RemoteRepo < gitProjects[j].RemoteRepo
-        }
-
-        return gitProjects[i].ProjectName < gitProjects[j].ProjectName
-    })
-
-    // Create CSV
-    csvFile, err := os.Create("git_projects_report.csv")
-    if err != nil {
-        fmt.Printf("❌ Failed to create CSV file: %v\n", err)
-
-        return
-    }
-    defer csvFile.Close()
-
-    writer := csv.NewWriter(csvFile)
-    defer writer.Flush()
-
-    writer.Write([]string{"Project name", "Path", "Remote repository", "Last commit date"})
-
-    for _, project := range gitProjects {
-        writer.Write([]string{
-            project.ProjectName,
-            project.Path,
-            project.RemoteRepo,
-            project.LastCommitDate.Format("2006-01-02 15:04:05"),
-        })
-    }
-
-    fmt.Println("✅ Report saved to 'git_projects_report.csv'")
-
-    return
+	var err error
+	switch {
+	case *merge:
+		err = runMerge(flag.Args())
+	case flag.NArg() > 0:
+		err = fmt.Errorf("unexpected argument %q", flag.Arg(0))
+	default:
+		var cfg config
+		if cfg, err = loadConfig(*configPath); err == nil {
+			if len(directories) > 0 {
+				cfg.Directories = directories
+			}
+			cfg.Exclude = append(cfg.Exclude, excludes...)
+			err = runScan(cfg, *pushScript)
+		}
+	}
+	if err != nil {
+		fmt.Printf("❌ %v\n", err)
+		os.Exit(1)
+	}
 }
 
-func getGitInfo(projectPath string) (string, time.Time, error) {
-    // Set a timeout of 10 seconds for git operations
-    ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-    defer cancel()
+func runScan(cfg config, pushScript bool) error {
+	if len(cfg.Directories) == 0 {
+		return errors.New("Please provide at least one --directory=/path or list directories in " + defaultConfigFile)
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		return fmt.Errorf("git is required: %w", err)
+	}
+	computer, err := cfg.computerName()
+	if err != nil {
+		return err
+	}
 
-    var devNull *os.File
-    // Try to open /dev/null once
-    // Important: devNull open error handling is separate from git errors
-    if dn, err := os.Open(os.DevNull); err == nil {
-        devNull = dn
-        defer devNull.Close()
-    }
+	paths, err := findAllRepos(cfg.Directories, newExcluder(cfg.Exclude))
+	if err != nil {
+		return err
+	}
+	projects := inspectRepos(paths, computer)
+	groups := groupProjects(projects)
+	fmt.Println("🔍 Comparing copies...")
+	markDuplicates(groups, commitsMissingFrom, filesMissingFrom, ignoredMissingFrom)
 
-    // --- 1. Getting Remote Repo ---
-    cmd := exec.CommandContext(ctx, "git", "remote", "get-url", "origin")
-    cmd.Dir = projectPath
-    // If we managed to open /dev/null, redirect stderr there
-    if devNull != nil {
-        cmd.Stderr = devNull
-    }
+	report := "git_projects_report_" + fileNamePart(computer) + ".csv"
+	if err := writeReport(report, groups, false); err != nil {
+		return fmt.Errorf("failed to save the report: %w", err)
+	}
+	printScanSummary(groups)
+	fmt.Printf("\n✅ Projects found: %d. Report saved to '%s'\n", len(projects), report)
 
-    remoteRepoBytes, err := cmd.Output()
-    remoteRepo := ""
+	if pushScript {
+		name := "git_projects_push_" + fileNamePart(computer) + ".sh"
+		if err := writeFileAtomically(name, []byte(buildPushScript(groups))); err != nil {
+			return fmt.Errorf("failed to save the push script: %w", err)
+		}
+		fmt.Printf("✅ Push script saved to '%s'. Uncomment the projects you want, then run: bash '%s'\n", name, name)
+	}
+	return nil
+}
 
-    if err != nil {
-        // Check the timeout
-        if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-            return "", time.Time{}, fmt.Errorf("Git remote operation timed out after 10s")
-        }
-        // Log in, but continue
-        fmt.Printf("⚠️ [%s] Failed to get remote repo: %v\n", projectPath, err)
-    } else {
-        remoteRepo = strings.TrimSpace(string(remoteRepoBytes))
-    }
+func runMerge(files []string) error {
+	if len(files) < 2 {
+		return errors.New("--merge needs at least two reports: --merge report1.csv report2.csv")
+	}
+	var projects []*GitProject
+	source := map[string]string{}
+	for _, file := range files {
+		loaded, err := readReport(file)
+		if err != nil {
+			return fmt.Errorf("%s: %w", file, err)
+		}
+		fromThisFile := map[string]bool{}
+		for _, p := range loaded {
+			if other, ok := source[p.Computer]; ok && !fromThisFile[p.Computer] {
+				return fmt.Errorf("%s and %s are both from computer %q; if these are different computers, set different \"computer\" names in %s",
+					other, file, p.Computer, defaultConfigFile)
+			}
+			source[p.Computer] = file
+			fromThisFile[p.Computer] = true
+		}
+		projects = append(projects, loaded...)
+	}
 
-    // --- 2. Get the date of the last commit ---
-    cmd = exec.CommandContext(ctx, "git", "log", "-1", "--format=%cd", "--date=iso")
-    cmd.Dir = projectPath
-    if devNull != nil {
-        cmd.Stderr = devNull
-    }
+	groups := groupProjects(projects)
+	// The repositories of other computers are not reachable from here, so
+	// everything that is not pushed counts as present only in that copy.
+	markDuplicates(groups,
+		func(_, p *GitProject) (int, error) { return p.Unpushed, nil },
+		func(_, p *GitProject) (int, error) { return p.Uncommitted, nil },
+		func(_, p *GitProject) string { return p.Ignored })
 
-    lastCommitBytes, err := cmd.Output()
-    if err != nil {
-        // Check if a timeout was the cause
-        if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-            return remoteRepo, time.Time{}, fmt.Errorf("Git log operation timed out after 10s")
-        }
-        return remoteRepo, time.Time{}, fmt.Errorf("Failed to get last commit date: %w", err)
-    }
-
-    lastCommitDateStr := strings.TrimSpace(string(lastCommitBytes))
-    // Fix: git log --date=iso outputs "2024-05-15 15:00:00 +0300",
-    // your format is correct.
-    lastCommitDate, err := time.Parse("2006-01-02 15:04:05 -0700", lastCommitDateStr)
-    if err != nil {
-        return remoteRepo, time.Time{}, fmt.Errorf("Failed to parse commit date '%s': %v", lastCommitDateStr, err)
-    }
-
-    return remoteRepo, lastCommitDate, nil
+	const report = "git_projects_merged.csv"
+	if err := writeReport(report, groups, true); err != nil {
+		return fmt.Errorf("failed to save the report: %w", err)
+	}
+	printMergeSummary(groups)
+	fmt.Printf("\n✅ Reports compared: %d. Result saved to '%s'\n", len(files), report)
+	return nil
 }

@@ -1,0 +1,11 @@
+{
+  "computer": "laptop-1",
+  "directories": [
+    "/home/me/projects",
+    "/media/me/backup"
+  ],
+  "exclude": [
+    "vendor",
+    "/media/me/backup/old"
+  ]
+}
